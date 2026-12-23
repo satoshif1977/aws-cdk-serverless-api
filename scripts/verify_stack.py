@@ -8,6 +8,7 @@ TypeScript/Go 実装との比較ポイント:
   - boto3 クライアントを引数で受け取る（依存注入）→ pytest でモック差し替え可能
   - VerifyResult dataclass で OK/NG を集計 → 終了コードに反映
   - 検証関数を独立させることで単体テストが容易
+  - describe/get 系は retry_call 経由（スロットリングでの誤報を防ぐ）
 
 使用方法:
     python scripts/verify_stack.py [--stack-id <スタックID>] [--region <リージョン>]
@@ -24,6 +25,8 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import boto3
+
+from retry import retry_call
 
 # ── デフォルト設定 ────────────────────────────────────────────
 DEFAULT_STACK_ID = "AwsCdkServerlessApiStack"
@@ -82,7 +85,7 @@ def verify_dynamodb_table(
     result = VerifyResult(section=f"DynamoDB: {table_name}")
 
     try:
-        resp = client.describe_table(TableName=table_name)
+        resp = retry_call(client.describe_table, TableName=table_name)
     except client.exceptions.ResourceNotFoundException:
         result.ng(f"テーブル '{table_name}' が見つかりません")
         return result
@@ -110,7 +113,7 @@ def verify_dynamodb_table(
 
     # TTL 属性（指定された場合のみ）
     if expected_ttl_attr:
-        ttl_resp = client.describe_time_to_live(TableName=table_name)
+        ttl_resp = retry_call(client.describe_time_to_live, TableName=table_name)
         ttl = ttl_resp.get("TimeToLiveDescription", {})
         if ttl.get("TimeToLiveStatus") in ("ENABLED", "ENABLING") and ttl.get("AttributeName") == expected_ttl_attr:
             result.ok(f"TTL 属性正常: {expected_ttl_attr}")
@@ -131,7 +134,7 @@ def verify_lambda_function(
     result = VerifyResult(section=f"Lambda: {function_name}")
 
     try:
-        resp = client.get_function(FunctionName=function_name)
+        resp = retry_call(client.get_function, FunctionName=function_name)
     except client.exceptions.ResourceNotFoundException:
         result.ng(f"Lambda 関数 '{function_name}' が見つかりません")
         return result
@@ -174,7 +177,7 @@ def verify_log_group(
     result = VerifyResult(section=f"CloudWatch Logs: {log_group_name}")
 
     try:
-        resp = client.describe_log_groups(logGroupNamePrefix=log_group_name)
+        resp = retry_call(client.describe_log_groups, logGroupNamePrefix=log_group_name)
     except Exception as e:
         result.ng(f"DescribeLogGroups エラー: {e}")
         return result
@@ -204,7 +207,7 @@ def verify_http_api(
     result = VerifyResult(section=f"API Gateway HTTP API: {api_name}")
 
     try:
-        resp = client.get_apis()
+        resp = retry_call(client.get_apis)
     except Exception as e:
         result.ng(f"GetApis エラー: {e}")
         return result
@@ -234,7 +237,7 @@ def verify_websocket_api(
     result = VerifyResult(section=f"API Gateway WebSocket API: {api_name}")
 
     try:
-        resp = client.get_apis()
+        resp = retry_call(client.get_apis)
     except Exception as e:
         result.ng(f"GetApis エラー: {e}")
         return result

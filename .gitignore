@@ -19,3 +19,7 @@ docs/.*.bkp
 # Go ビルド成果物（go build の出力）
 *.exe
 lambda_go/*/items_handler
+
+# Python テスト成果物
+.coverage
+coverage.xml
