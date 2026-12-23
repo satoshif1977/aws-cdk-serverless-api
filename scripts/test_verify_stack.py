@@ -10,7 +10,9 @@ from __future__ import annotations
 from unittest.mock import MagicMock, patch
 
 import pytest
+from botocore.exceptions import ClientError
 
+from retry import DEFAULT_CONFIG
 from verify_stack import (
     VerifyResult,
     verify_dynamodb_table,
@@ -96,6 +98,19 @@ def make_apigw_client(
     else:
         client.get_apis.return_value = {"Items": apis or []}
     return client
+
+
+def make_throttling_error(
+    code: str = "ThrottlingException", status: int = 429
+) -> ClientError:
+    """リトライ対象の ClientError を組み立てる"""
+    return ClientError(
+        {
+            "Error": {"Code": code, "Message": code},
+            "ResponseMetadata": {"HTTPStatusCode": status},
+        },
+        "TestOperation",
+    )
 
 
 def has_ng(result: VerifyResult) -> bool:
@@ -309,3 +324,98 @@ class TestVerifyWebSocketApi:
         ]
         result = verify_websocket_api("my-ws", make_apigw_client(apis))
         assert not has_ng(result)
+
+
+# ── リトライ結線テスト ────────────────────────────────────────
+# 目的は「retry_call に通っていること」を固定すること。
+# verify_stack.py から retry_call を外すと、ここが落ちて退行に気づける。
+class TestRetryIntegration:
+    """スロットリングが 1 回起きても誤って NG にしないことを確認する"""
+
+    @pytest.fixture(autouse=True)
+    def _no_wait(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """実待機をゼロにする（テストを速く・決定的に保つ）"""
+        monkeypatch.setattr("retry.time.sleep", lambda _s: None)
+        monkeypatch.setattr("retry.random.random", lambda: 1.0)
+
+    def test_DescribeTableがスロットリングから復帰する(self) -> None:
+        client = make_dynamo_client()
+        client.describe_table.side_effect = [
+            make_throttling_error(),
+            {"Table": _default_table()},
+        ]
+        result = verify_dynamodb_table("stack-items", client)
+        assert client.describe_table.call_count == 2
+        assert not has_ng(result)
+
+    def test_GetFunctionがスロットリングから復帰する(self) -> None:
+        client = make_lambda_client()
+        client.get_function.side_effect = [
+            make_throttling_error(),
+            {
+                "Configuration": {
+                    "Runtime": "nodejs22.x",
+                    "State": "Active",
+                    "TracingConfig": {"Mode": "PassThrough"},
+                }
+            },
+        ]
+        result = verify_lambda_function("stack-items-handler", client)
+        assert client.get_function.call_count == 2
+        assert not has_ng(result)
+
+    def test_DescribeLogGroupsがスロットリングから復帰する(self) -> None:
+        client = make_logs_client()
+        client.describe_log_groups.side_effect = [
+            make_throttling_error(),
+            {"logGroups": [{"logGroupName": "/aws/lambda/x", "retentionInDays": 7}]},
+        ]
+        result = verify_log_group("/aws/lambda/x", client)
+        assert client.describe_log_groups.call_count == 2
+        assert not has_ng(result)
+
+    def test_GetApisがスロットリングから復帰する(self) -> None:
+        client = make_apigw_client()
+        client.get_apis.side_effect = [
+            make_throttling_error(),
+            {"Items": [{"Name": "stack-items-api", "ProtocolType": "HTTP"}]},
+        ]
+        result = verify_http_api("stack-items-api", client)
+        assert client.get_apis.call_count == 2
+        assert not has_ng(result)
+
+    def test_WebSocketのGetApisもスロットリングから復帰する(self) -> None:
+        client = make_apigw_client()
+        client.get_apis.side_effect = [
+            make_throttling_error(),
+            {"Items": [{"Name": "stack-ws-api", "ProtocolType": "WEBSOCKET"}]},
+        ]
+        result = verify_websocket_api("stack-ws-api", client)
+        assert client.get_apis.call_count == 2
+        assert not has_ng(result)
+
+    def test_リトライ不能なエラーは即座にNGになる(self) -> None:
+        """ValidationException はリトライせず 1 回で諦める（無駄に待たない）"""
+        client = make_apigw_client()
+        client.get_apis.side_effect = make_throttling_error(
+            code="ValidationException", status=400
+        )
+        result = verify_http_api("stack-items-api", client)
+        assert client.get_apis.call_count == 1
+        assert has_ng(result)
+
+    def test_スロットリングが続けば最終的にNGになる(self) -> None:
+        """誤報は防ぐが、本物の異常は隠さない"""
+        client = make_apigw_client()
+        client.get_apis.side_effect = make_throttling_error()
+        result = verify_http_api("stack-items-api", client)
+        assert client.get_apis.call_count == DEFAULT_CONFIG.max_attempts
+        assert has_ng(result)
+
+    def test_ResourceNotFoundは従来どおり専用メッセージになる(self) -> None:
+        """retry_call が例外をラップしていないことの確認"""
+        client = make_dynamo_client()
+        client.describe_table.side_effect = client.exceptions.ResourceNotFoundException()
+        result = verify_dynamodb_table("stack-items", client)
+        assert client.describe_table.call_count == 1
+        assert any("見つかりません" in it.message for it in result.items)

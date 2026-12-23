@@ -101,7 +101,9 @@ aws-cdk-serverless-api/
 │   └── retry.test.ts                    # リトライ ユニットテスト
 ├── scripts/
 │   ├── verify_stack.py                  # Python 版スタック検証（boto3・DI パターン）
-│   ├── test_verify_stack.py             # pytest テスト（37件・MagicMock）
+│   ├── retry.py                         # Python 版リトライ（TypeScript / Go 版と同設計）
+│   ├── test_verify_stack.py             # pytest テスト（MagicMock・リトライ結線を含む）
+│   ├── test_retry.py                    # リトライ ユニットテスト
 │   └── requirements-dev.txt             # pytest + boto3
 └── .github/workflows/
     ├── ci.yml                           # CDK Assertions テスト CI
@@ -212,8 +214,27 @@ CDK Assertions・ハンドラー・ユーティリティのユニットテスト
 | **リトライ** | **`src/handlers/retry.ts`（自作）** |
 
 リトライだけ自作しているのは、**Powertools に相当する機能が無い**ためです。
-指数バックオフ + フルジッターの実装で、Go 版（`lambda_go/items_handler/retry.go`）と
-同じ設計を並置しています。
+指数バックオフ + フルジッターの実装を **3 言語で並置**しています。
+
+| 言語 | ファイル | 対象 |
+|---|---|---|
+| TypeScript | `src/handlers/retry.ts` | Lambda から叩く DynamoDB |
+| Go | `lambda_go/items_handler/retry.go` | 同上（Go 実装版） |
+| Python | `scripts/retry.py` | `verify_stack.py` の describe / get 系 |
+
+設計の核は 3 言語で同じです。
+
+- 指数バックオフ `base * 2^(n-1)` を上限でクランプし、**フルジッター**で 0〜その値に散らす
+  （同時に失敗したクライアントがリトライで再衝突するのを防ぐ。AWS 公式推奨方式）
+- **sleep / rand を注入可能にする** — テストが実待機ゼロかつ決定的になる
+- **元の例外をラップしない** — 呼び出し側の `except ClientError` / `errors.As` を壊さない
+- リトライ不能なエラー（`ResourceNotFound` / `Validation` 等）は即座に諦める
+
+`verify_stack.py` に入れている理由は、このスクリプトが 1 回の実行で
+describe / get 系 API を **9 回連続**で呼ぶためです。リトライが無いと
+スロットリングが 1 回起きただけで該当セクションが NG になり、
+**デプロイは成功しているのに検証が失敗する（＝誤報）**という状態になります。
+検証の仕組みが誤報を出すと、本物の異常まで信用されなくなります。
 
 Lambda のログは 1 行の JSON として出力され、CloudWatch Logs Insights で
 フィールド単位の検索・集計ができます。
